@@ -27,9 +27,9 @@ struct DiabTimerApp: App {
                 break
             }
         }
-        .backgroundTask(.appRefresh(AppConfiguration.backgroundRefreshIdentifier)) {
-            await BackgroundSync.performRefresh()
-        }
+        // Kein `.backgroundTask(.appRefresh)`: zusammen mit `scenePhase` stürzt SwiftUI damit beim
+        // Start ab (SIGABRT in `_updateSnapshotAndStateRestorationWithAction`, Apple FB16668289).
+        // Der Hintergrund-Abgleich wird stattdessen im AppDelegate registriert.
     }
 }
 
@@ -40,6 +40,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
         ReminderScheduler.registerCategories()
+        BackgroundSync.registerRefreshTask()
 
         ChangeService.shared.cloudSyncEnabled = true
         NSUbiquitousKeyValueStore.default.synchronize()
@@ -129,6 +130,28 @@ enum BackgroundSync {
         guard backgroundTaskID != .invalid else { return }
         UIApplication.shared.endBackgroundTask(backgroundTaskID)
         backgroundTaskID = .invalid
+    }
+
+    /// Muss vor dem Ende von `didFinishLaunching` laufen. Der Handler läuft auf der Main-Queue,
+    /// damit auch `setTaskCompleted` (und der Snapshot, den UIKit danach macht) auf dem Main-Thread bleibt.
+    static func registerRefreshTask() {
+        BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: AppConfiguration.backgroundRefreshIdentifier,
+            using: .main
+        ) { task in
+            nonisolated(unsafe) let refreshTask = task
+            MainActor.assumeIsolated {
+                let work = Task { @MainActor in
+                    await performRefresh()
+                    guard !Task.isCancelled else { return }
+                    refreshTask.setTaskCompleted(success: true)
+                }
+                refreshTask.expirationHandler = {
+                    work.cancel()
+                    refreshTask.setTaskCompleted(success: false)
+                }
+            }
+        }
     }
 
     static func performRefresh() async {
