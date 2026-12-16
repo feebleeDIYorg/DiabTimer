@@ -56,22 +56,33 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         return true
     }
 
+    // Bewusst die Varianten mit Completion-Handler statt `async`: Bei den `async`-Varianten ruft der
+    // vom Compiler erzeugte Thunk den Completion-Handler auf einem Hintergrund-Thread auf. UIKit
+    // aktualisiert danach den App-Snapshot und stürzt ab („Call must be made on main thread“,
+    // SIGABRT in `_performBlockAfterCATransactionCommitSynchronizes`), z. B. beim Tippen auf eine
+    // Benachrichtigungs-Aktion, während die App nicht läuft.
+
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping @Sendable (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
     }
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping @Sendable () -> Void
+    ) {
         let action = response.actionIdentifier
         let userInfo = response.notification.request.content.userInfo
         let kinds = (userInfo[ReminderScheduler.kindsKey] as? [String] ?? []).compactMap(TimerKind.init(rawValue:))
         let changeDate = (userInfo[ReminderScheduler.dateKey] as? Double).map(Date.init(timeIntervalSince1970:))
-        await NotificationActions.handle(action: action, kinds: kinds, changeDate: changeDate)
+        Task { @MainActor in
+            await NotificationActions.handle(action: action, kinds: kinds, changeDate: changeDate)
+            completionHandler()
+        }
     }
 }
 
